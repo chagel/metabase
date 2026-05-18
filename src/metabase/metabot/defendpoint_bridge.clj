@@ -143,13 +143,18 @@
   (api.macros/ns-handler (the-ns ns-sym)))
 
 (defn- handler-for-tool
-  "Find the namespace symbol whose prefix matches `tool-path`, then return its
-  ns-handler. Memoised in prod so we resolve the handler only once. Skips entries
-  whose namespace failed to load (so OSS builds can declare EE namespaces here
-  without crashing)."
-  [tool-path]
+  "Find the namespace symbol whose prefix matches `path-template`, then return its
+  ns-handler. Skips entries whose namespace failed to load (so OSS builds can
+  declare EE namespaces here without crashing).
+
+  IMPORTANT: callers must pass the un-interpolated `path` template (e.g.
+  `/api/card/{id}`), not a path with the id substituted. The handler resolution
+  depends only on the URL prefix, never on the substituted id — and the memo
+  cache below keys on this argument, so passing distinct resolved paths would
+  grow the cache unboundedly with every distinct entity id touched."
+  [path-template]
   (some (fn [[ns-sym prefix]]
-          (when (and (str/starts-with? tool-path prefix)
+          (when (and (str/starts-with? path-template prefix)
                      (find-ns ns-sym))
             [ns-sym prefix (ns-handler-for ns-sym)]))
         ;; Sort by descending prefix length so a more-specific prefix wins over a
@@ -159,12 +164,16 @@
 
 (def ^:private memoised-handler-for-tool
   ;; Cache only in prod; in dev we want REPL-driven changes to defendpoints to take effect.
+  ;;
+  ;; The cache key is the endpoint's path *template* (`/api/card/{id}`), drawn from
+  ;; the fixed manifest. Cache size is bounded by the number of bridged endpoints
+  ;; (~30), independent of how many entity ids ever flow through.
   (memoize handler-for-tool))
 
-(defn- resolve-handler [tool-path]
+(defn- resolve-handler [path-template]
   (if config/is-dev?
-    (handler-for-tool tool-path)
-    (memoised-handler-for-tool tool-path)))
+    (handler-for-tool path-template)
+    (memoised-handler-for-tool path-template)))
 
 (defn- ring-method [method-str]
   (keyword (u/lower-case-en method-str)))
@@ -518,14 +527,17 @@
         allowed-keys           (inputschema-allowed-keys inputSchema)]
     (fn [arguments]
       (try
-        (let [filtered                     (filter-arguments allowed-keys arguments)
-              [resolved-path remaining]    (interpolate-path path filtered)
-              [_ns-sym prefix handler]     (resolve-handler resolved-path)]
+        ;; Handler resolution must use the un-interpolated path template, not the
+        ;; resolved path — see [[handler-for-tool]]. Interpolation runs after so
+        ;; the resolved path can still be passed into the synthetic Ring request.
+        (let [filtered                  (filter-arguments allowed-keys arguments)
+              [_ns-sym prefix handler]  (resolve-handler path)]
           (when-not handler
-            (throw (ex-info (str "No bridged namespace handles path: " resolved-path)
-                            {:agent-error? true :path resolved-path})))
-          (let [request  (build-request ring-method-kw resolved-path prefix remaining)
-                response (invoke-handler handler request)]
+            (throw (ex-info (str "No bridged namespace handles path: " path)
+                            {:agent-error? true :path path})))
+          (let [[resolved-path remaining] (interpolate-path path filtered)
+                request                   (build-request ring-method-kw resolved-path prefix remaining)
+                response                  (invoke-handler handler request)]
             (shape-result name filtered response)))
         (catch Throwable t
           (log/warn t "Bridge tool failure" {:tool name})

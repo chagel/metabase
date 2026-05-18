@@ -8,6 +8,32 @@
    [metabase.util.json :as json]
    [toucan2.core :as t2]))
 
+(deftest handler-resolution-keys-on-path-template-test
+  (testing "handler-for-tool is invoked with the path template (`/api/card/{id}`), not the substituted path"
+    ;; If the bridge ever passes the resolved path here, the memoize cache would
+    ;; grow with every distinct entity id. Pin the key shape with a spy.
+    (mt/with-current-user (mt/user->id :crowberto)
+      (binding [scope/*current-user-scope* #{"agent:card:*"}]
+        (mt/with-temp [:model/Card {id-1 :id} {:name "Cache Key Card 1"}
+                       :model/Card {id-2 :id} {:name "Cache Key Card 2"}]
+          (let [seen-args (atom [])
+                orig      @#'bridge/resolve-handler
+                spy       (fn [arg]
+                            (swap! seen-args conj arg)
+                            (orig arg))]
+            (with-redefs-fn {#'bridge/resolve-handler spy}
+              (fn []
+                (let [tool (get (bridge/endpoint-tools #{"update_card"}) "update_card")]
+                  ((:fn tool) {:id id-1 :name "Cache Key Card 1 (renamed)"})
+                  ((:fn tool) {:id id-2 :name "Cache Key Card 2 (renamed)"}))))
+            (let [keys-set (set @seen-args)]
+              (is (= 1 (count keys-set))
+                  (str "resolve-handler must be invoked with the path template every time, "
+                       "not with id-substituted paths — otherwise the prod memoize cache grows "
+                       "unboundedly. Saw: " (pr-str keys-set)))
+              (is (some (fn [k] (re-find #"\{id\}" (str k))) keys-set)
+                  "the key should contain the `{id}` placeholder, proving it's the template"))))))))
+
 (deftest manifest-includes-collection-tools-test
   (testing "the four annotated collection endpoints show up in the manifest"
     (let [names (bridge/manifest-tool-names)]
